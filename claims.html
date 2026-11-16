@@ -421,6 +421,14 @@ function autoLookup() {
 const SYNC_MIN = 3, NCOL = 33;
 const F_MAP = [[0,'days','n'],[1,'mall'],[2,'recv','d'],[3,'ship','d'],[4,'waybill'],[5,'name'],[6,'type'],[7,'reason'],[8,'productCode'],[9,'product'],[10,'qty','n'],[11,'missingCode'],[12,'missing'],[13,'misQty','n'],[14,'accidentCode'],[15,'accident'],[16,'accQty','n'],[17,'reship'],[18,'courierOk'],[20,'stockAdjDate','d'],[21,'note'],[22,'price','n'],[23,'claimDelivery','n'],[24,'tempZone'],[25,'delivery','n'],[26,'material','n'],[27,'deliveryCalc','n'],[28,'workCalc','n'],[31,'workType'],[32,'boxCode']];
 const isBlank = v => v === undefined || v === null || String(v).trim() === '';
+// 엑셀에서 배송비(Z)를 택배비(AB)+작업료(AC)와 다르게 직접 적었으면 클레임 관리 자동 계산이 덮어쓰지 않게 표시
+function markManualDelivery(a) {
+  const hasCalc = !isBlank(a.deliveryCalc) || !isBlank(a.workCalc);
+  const want = hasCalc && !isBlank(a.delivery) && +a.delivery !== (+a.deliveryCalc || 0) + (+a.workCalc || 0);
+  if (want && !a.deliveryManual) { a.deliveryManual = true; return true; }
+  if (!want && a.deliveryManual) { delete a.deliveryManual; return true; }
+  return false;
+}
 const wbKey = v => String(v ?? '').replace(/[\s\-]/g, '').replace(/\.0+$/, '');
 function fromCell(v, t) {
   if (isBlank(v) || /^#(N\/A|VALUE!|REF!|DIV\/0!|NAME\?|NULL!|NUM!)/.test(String(v))) return '';
@@ -497,6 +505,10 @@ async function runSync(manual) {
     xl.forEach(r => { const w = wbKey(vals[r][4]), t = fromCell(vals[r][6]); if (w && t && !WB_TYPE[w]) WB_TYPE[w] = t; });
     const before = new Map(app.map(a => [a.id, JSON.stringify(a)]));
     const SNAP_KEY = 'claims-excel.snap.' + ym; let snap = {}; try { snap = JSON.parse(localStorage.getItem(SNAP_KEY) || '{}') || {}; } catch {}
+    // 지난 동기화 기록을 서버에도 둬서 다른 PC·다른 주소에서 동기화해도 엑셀 수정분을 되돌리지 않게 함
+    const SNAP_URL = base ? base + '/mw/claims_xsnap/' + ym + '.json' : '';
+    if (SNAP_URL) { try { const sr = await (await fetch(SNAP_URL)).json(); if (sr && sr.j) Object.assign(snap, JSON.parse(sr.j) || {}); } catch {} }
+    const prevSnap = JSON.parse(JSON.stringify(snap));
     const sv = v => { const s = String(v ?? '').trim(); return /^-?[\d,]+(\.\d+)?$/.test(s) ? String(+s.replace(/,/g, '')) : s; };
     const same = (a, b) => sv(a) === sv(b);
     const snapOf = a => { const o = {}; F_MAP.forEach(([, f]) => { o[f] = sv(a[f]); }); return o; };
@@ -530,6 +542,7 @@ async function runSync(manual) {
         const n = { id: idBase++, ...obj, productList: obj.product, excluded: false };
         if (!n.missingCode && obj.reason === '누락') n.missingCode = obj.productCode;
         if (!n.accidentCode && ACC.includes(obj.reason)) n.accidentCode = obj.productCode;
+        markManualDelivery(n);
         app.push(n); fromXl.add(n); addApp++; continue;
       }
       matched.add(hit);
@@ -560,7 +573,8 @@ async function runSync(manual) {
         // 재출고송장 칸의 '재출고' 같은 표시 글자는 엑셀의 실제 송장번호로 교체
         const placeholder = f === 'reship' && !isBlank(av) && !/\d{6,}/.test(String(av)) && /\d{6,}/.test(String(xv ?? ''));
         // 지난 동기화 이후 어느 쪽이 바뀌었는지 보고 바뀐 쪽 값을 반영 (기록이 없으면 클레임 관리 기준)
-        const xlChanged = b !== undefined ? (same(av, b) && !same(xv, b)) : (isBlank(av) || placeholder);
+        // 기록이 없으면 엑셀에 값이 있을 때 엑셀 기준 (엑셀에서 고친 값을 되돌리지 않음)
+        const xlChanged = b !== undefined ? (same(av, b) && !same(xv, b)) : (!isBlank(xv) || placeholder);
         // 누락/사고 품목·수량을 클레임 관리에 입력했으면 엑셀 수식 결과로 되돌리지 않고 입력값을 엑셀에 적음
         if (DERIVED.has(f) && !isBlank(av) && isF(r, c)) { out[c] = av; changed = true; fillXl++; return; }
         if (isF(r, c)) {
@@ -571,6 +585,7 @@ async function runSync(manual) {
         else if (xlChanged) { hit[f] = isBlank(xv) ? '' : xv; fillApp++; }
         else if (!isF(r, c) && !(isBlank(av) && b === undefined)) { out[c] = isBlank(av) ? '' : av; changed = true; fillXl++; }
       });
+      if (markManualDelivery(hit)) fillApp++;
       snap[hit.id] = snapOf(derived(hit));
       if (changed) rowWrites.push({ r, out });
     }
@@ -637,14 +652,34 @@ async function runSync(manual) {
     try { localStorage.setItem(SNAP_KEY, JSON.stringify(snap)); } catch {}
     if (addApp || fillApp) {
       localStorage.setItem(key, JSON.stringify(app));
-      if (base && (remoteOk || !before.size)) for (const a of app) {
+      // 엑셀에서 가져온 값이 서버에 저장되지 못하면 기록을 이전 상태로 되돌려 다음 동기화 때 다시 반영 (엑셀 값을 덮어쓰지 않게)
+      const undoSnap = a => { if (prevSnap[a.id] !== undefined) snap[a.id] = prevSnap[a.id]; else delete snap[a.id]; };
+      const canPut = base && (remoteOk || !before.size);
+      for (const a of app) {
         const s = JSON.stringify(a); if (before.get(a.id) === s) continue;
-        // 동기화하는 동안 클레임 관리에서 수정한 행은 덮어쓰지 않음
-        if (before.has(a.id)) { try { const cur = await (await fetch(base + '/mw/claims/' + ym + '/' + rkey(a.id) + '.json')).json(); if (cur && cur.j && cur.j !== before.get(a.id)) continue; } catch {} }
-        try { const res = await fetch(base + '/mw/claims/' + ym + '/' + rkey(a.id) + '.json', { method: 'PUT', body: JSON.stringify({ j: s, at: Date.now(), by: '엑셀동기화' }) }); if (res.ok && fromXl.has(a)) snap[a.id] = snapOf(a); } catch {}
+        if (!base) continue;
+        if (!canPut) { undoSnap(a); continue; }
+        const u = base + '/mw/claims/' + ym + '/' + rkey(a.id) + '.json';
+        let body = s;
+        // 동기화하는 동안 클레임 관리에서 수정한 행: 그 수정은 살리고 엑셀에서 바뀐 칸만 합쳐서 저장
+        if (before.has(a.id)) {
+          try {
+            const cur = await (await fetch(u)).json();
+            if (cur && cur.j && cur.j !== before.get(a.id)) {
+              const old = JSON.parse(before.get(a.id)), merged = JSON.parse(cur.j);
+              Object.keys(a).forEach(f => { if (JSON.stringify(a[f]) !== JSON.stringify(old[f])) merged[f] = a[f]; });
+              body = JSON.stringify(merged);
+            }
+          } catch {}
+        }
+        try {
+          const res = await fetch(u, { method: 'PUT', body: JSON.stringify({ j: body, at: Date.now(), by: '엑셀동기화' }) });
+          if (!res.ok) undoSnap(a); else if (fromXl.has(a)) snap[a.id] = snapOf(a);
+        } catch { undoSnap(a); }
       }
       try { localStorage.setItem(SNAP_KEY, JSON.stringify(snap)); } catch {}
     }
+    if (SNAP_URL) { try { await fetch(SNAP_URL, { method: 'PUT', body: JSON.stringify({ j: JSON.stringify(snap), at: Date.now() }) }); } catch {} }
     const t = new Date().toTimeString().slice(0, 5);
     set({ syncMsg: `${SYNC_MIN}분마다 자동 동기화 · 마지막 ${t} · 엑셀→클레임 관리 추가 ${addApp}·채움 ${fillApp} / 클레임 관리→엑셀 추가 ${addXl}·채움 ${fillXl}·삭제 ${delXl}` });
     if (rowWrites.length || rowDeletes.length) { const book = Engine.load(await downloadWorkbook(ref)); if (book.byName[S.sheetName]) set({ wb: book }); }
