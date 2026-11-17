@@ -419,8 +419,21 @@ function autoLookup() {
 }
 // ---------- 클레임 관리 ↔ OneDrive 엑셀 자동 동기화 (빈 칸만 채움, 기존 값 유지) ----------
 const SYNC_MIN = 3, NCOL = 33;
-const F_MAP = [[0,'days','n'],[1,'mall'],[2,'recv','d'],[3,'ship','d'],[4,'waybill'],[5,'name'],[6,'type'],[7,'reason'],[8,'productCode'],[9,'product'],[10,'qty','n'],[11,'missingCode'],[12,'missing'],[13,'misQty','n'],[14,'accidentCode'],[15,'accident'],[16,'accQty','n'],[17,'reship'],[18,'courierOk'],[20,'stockAdjDate','d'],[21,'note'],[22,'price','n'],[23,'claimDelivery','n'],[24,'tempZone'],[25,'delivery','n'],[26,'material','n'],[27,'deliveryCalc','n'],[28,'workCalc','n'],[31,'workType'],[32,'boxCode']];
+let F_MAP = [[0,'days','n'],[1,'mall'],[2,'recv','d'],[3,'ship','d'],[4,'waybill'],[5,'name'],[6,'type'],[7,'reason'],[8,'productCode'],[9,'product'],[10,'qty','n'],[11,'missingCode'],[12,'missing'],[13,'misQty','n'],[14,'accidentCode'],[15,'accident'],[16,'accQty','n'],[17,'reship'],[18,'courierOk'],[20,'stockAdjDate','d'],[21,'note'],[22,'price','n'],[23,'claimDelivery','n'],[24,'tempZone'],[25,'delivery','n'],[26,'material','n'],[27,'deliveryCalc','n'],[28,'workCalc','n'],[31,'workType'],[32,'boxCode']];
 const isBlank = v => v === undefined || v === null || String(v).trim() === '';
+const F_BASE = F_MAP.map(x => x.slice());
+// 엑셀 1행 제목으로 칸 위치를 찾음 (열이 추가·삭제돼도 다른 칸에 쓰지 않게)
+const F_HEAD = { days: /^출고일수/, mall: /쇼핑몰/, recv: /접수일/, ship: /^출고일$/, waybill: /운송장/, name: /수취인/, type: /^구분$/, reason: /^사유$/, product: /원주문/, missing: /누락제품/, accident: /오배송|사고제품/, reship: /재출고/, courierOk: /택배사고접수/, stockAdjDate: /재고조정/, note: /^비고/, price: /실결제/, claimDelivery: /사고접수택배비/, tempZone: /^품온/, delivery: /^배송비/, material: /^부자재/, deliveryCalc: /^택배비$/, workCalc: /^작업료/, workType: /기본\/세트/, boxCode: /포장박스/ };
+const F_REL = { productCode: ['product', -1], qty: ['product', 1], missingCode: ['missing', -1], misQty: ['missing', 1], accidentCode: ['accident', -1], accQty: ['accident', 1] };
+function resolveCols(hrow) {
+  const H = (hrow || []).map(h => String(h ?? '').replace(/\s/g, ''));
+  const pos = {}; Object.entries(F_HEAD).forEach(([f, re]) => { const i = H.findIndex(h => re.test(h)); if (i >= 0) pos[f] = i; });
+  if (pos.reship === undefined || pos.courierOk === undefined || pos.waybill === undefined) throw new Error('엑셀 1행에서 운송장번호·재출고 송장번호·택배사고 접수 제목을 찾지 못해 동기화를 멈췄습니다');
+  Object.entries(F_REL).forEach(([f, [a, d]]) => { if (pos[a] !== undefined) pos[f] = pos[a] + d; });
+  const used = new Set();
+  return F_BASE.map(([c, f, t]) => { let i = pos[f] !== undefined ? pos[f] : c; if (used.has(i)) i = -1; used.add(i); return [i, f, t]; }).filter(x => x[0] >= 0);
+}
+const COURIER_OK = /^(O|o|X|x|필요|)$/;
 // 엑셀에서 배송비(Z)를 택배비(AB)+작업료(AC)와 다르게 직접 적었으면 클레임 관리 자동 계산이 덮어쓰지 않게 표시
 function markManualDelivery(a) {
   const hasCalc = !isBlank(a.deliveryCalc) || !isBlank(a.workCalc);
@@ -486,8 +499,10 @@ async function runSync(manual) {
     const rng = await sheetRange(ref, sheet, `A1:${col(endCol)}${endRow}`);
     const vals = rng.values || [], fms = rng.formulas || [];
     const isF = (r, c) => String(fms[r]?.[c] ?? '').startsWith('=');
+    F_MAP = resolveCols(vals[0]);
+    const CI = {}; F_MAP.forEach(([c, f]) => { CI[f] = c; });
     const xl = []; let last = 0;
-    for (let r = 1; r < vals.length; r++) { if (isBlank(vals[r][4]) && isBlank(vals[r][5])) continue; last = r; xl.push(r); }
+    for (let r = 1; r < vals.length; r++) { if (isBlank(vals[r][CI.waybill]) && isBlank(vals[r][CI.name ?? 5])) continue; last = r; xl.push(r); }
     const key = 'claims_v3_' + ym;
     let app = []; try { app = JSON.parse(localStorage.getItem(key) || '[]') || []; } catch {}
     // 클레임 관리가 다른 사이트에서 열려도 같은 데이터를 쓰도록 공유 서버 값을 기준으로 사용
@@ -502,7 +517,7 @@ async function runSync(manual) {
     }
     WB_TYPE = {};
     app.forEach(a => { const w = wbKey(a.waybill); if (w && a.type && !WB_TYPE[w]) WB_TYPE[w] = a.type; });
-    xl.forEach(r => { const w = wbKey(vals[r][4]), t = fromCell(vals[r][6]); if (w && t && !WB_TYPE[w]) WB_TYPE[w] = t; });
+    xl.forEach(r => { const w = wbKey(vals[r][CI.waybill]), t = fromCell(vals[r][CI.type ?? 6]); if (w && t && !WB_TYPE[w]) WB_TYPE[w] = t; });
     const before = new Map(app.map(a => [a.id, JSON.stringify(a)]));
     const SNAP_KEY = 'claims-excel.snap.' + ym; let snap = {}; try { snap = JSON.parse(localStorage.getItem(SNAP_KEY) || '{}') || {}; } catch {}
     // 지난 동기화 기록을 서버에도 둬서 다른 PC·다른 주소에서 동기화해도 엑셀 수정분을 되돌리지 않게 함
@@ -529,6 +544,7 @@ async function runSync(manual) {
     const ACC = ['파손반송','파손수령','배송지연','송장흐름없음','분실','오배송','오출고'];
     for (const r of xl) {
       const row = vals[r], obj = {}; F_MAP.forEach(([c, f, t]) => obj[f] = fromCell(row[c], t));
+      if (!COURIER_OK.test(String(obj.courierOk ?? '').trim())) obj.courierOk = '';
       let hit = (pool.get(k(obj)) || []).shift();
       if (!hit) {
         // 품목명 표기가 달라도 같은 송장·같은 품목코드면 같은 건, 송장에 남은 행이 1개뿐일 때만 같은 건으로 봄
@@ -586,6 +602,8 @@ async function runSync(manual) {
         else if (!isF(r, c) && !(isBlank(av) && b === undefined)) { out[c] = isBlank(av) ? '' : av; changed = true; fillXl++; }
       });
       if (markManualDelivery(hit)) fillApp++;
+      // 택배사고 접수 칸에는 O·X·필요 말고는 적지 않음
+      if (out[CI.courierOk] != null && !COURIER_OK.test(String(out[CI.courierOk]).trim())) out[CI.courierOk] = null;
       snap[hit.id] = snapOf(derived(hit));
       if (changed) rowWrites.push({ r, out });
     }
@@ -600,7 +618,7 @@ async function runSync(manual) {
     };
     // 접수일 → 입력일(입력 순서) → 출고일: 같은 접수일이면 이미 엑셀에 있는 행 뒤, 입력한 순서대로
     const ordOf = rv => md(rv);
-    const xlOrd = xl.map(r => [r, ordOf(vals[r][2])]);
+    const xlOrd = xl.map(r => [r, ordOf(vals[r][CI.recv ?? 2])]);
     const groups = new Map();
     appOnly.map(a => ({ a, o: ordOf(a.recv) })).sort((x, y) => x.o - y.o || (+x.a.id || 0) - (+y.a.id || 0) || md(x.a.ship) - md(y.a.ship)).forEach(({ a, o }) => {
       let t = xl.length ? xl[0] : 1;
